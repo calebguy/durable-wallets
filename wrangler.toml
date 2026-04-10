@@ -1,4 +1,4 @@
-name = "durable-wallets"
+name = "writer-durable-wallet"
 main = "src/index.ts"
 compatibility_date = "2024-10-11"
 
@@ -12,8 +12,23 @@ bindings = [
 tag = "v1"
 new_sqlite_classes = ["WalletDurableObject", "WalletPoolDurableObject"]
 
+[observability]
+enabled = false
+head_sampling_rate = 1
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+persist = true
+invocation_logs = true
+
+[observability.traces]
+enabled = false
+persist = true
+head_sampling_rate = 1
+
 [vars]
-CHAIN_ID = "84532"
+CHAIN_ID = "10"
 # MAX_SUBMITTED = "3"                # Max txs in flight per wallet (default: 3)
 # POLL_INTERVAL = "2000"              # Alarm interval in ms (default: 2000)
 # TX_RETENTION = "50"                 # Number of confirmed txs to keep (default: 50)
