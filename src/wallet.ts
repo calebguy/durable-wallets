@@ -3,15 +3,15 @@ import {
 	createWalletClient,
 	createPublicClient,
 	http,
-	extractChain,
 	encodeFunctionData,
 	parseAbiItem,
+	type AbiFunction,
 	type Address,
-	type Hex,
-	type PublicClient,
 	type Chain,
-	type WalletClient,
+	type Hex,
 	type HttpTransport,
+	type PublicClient,
+	type WalletClient,
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import * as chains from "viem/chains";
@@ -42,6 +42,26 @@ const DEFAULT_MAX_SUBMITTED = 3;
 const DEFAULT_POLL_INTERVAL = 2_000;
 const DEFAULT_TX_RETENTION = 50;
 
+function serializeError(error: unknown): Record<string, unknown> {
+	if (!(error instanceof Error)) {
+		return { message: String(error) };
+	}
+
+	return {
+		name: error.name,
+		message: error.message,
+		stack: error.stack,
+		cause:
+			error.cause instanceof Error
+				? {
+						name: error.cause.name,
+						message: error.cause.message,
+						stack: error.cause.stack,
+					}
+				: error.cause,
+	};
+}
+
 export class WalletDurableObject extends DurableObject<WalletEnv> {
 	private walletClient: WalletClient<
 		HttpTransport,
@@ -54,10 +74,12 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 		if (!this.env.CHAIN_ID) {
 			throw new Error("CHAIN_ID environment variable is required");
 		}
-		return extractChain({
-			chains: Object.values(chains),
-			id: parseInt(this.env.CHAIN_ID),
-		});
+		const chainId = Number(this.env.CHAIN_ID);
+		const chain = Object.values(chains).find((item) => item.id === chainId);
+		if (!chain) {
+			throw new Error(`Unsupported CHAIN_ID ${this.env.CHAIN_ID}`);
+		}
+		return chain;
 	}
 
 	private getClients(walletAddress: string) {
@@ -109,7 +131,7 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 		// Encode calldata before claiming a nonce so malformed input doesn't leave gaps
 		let calldata: Hex | undefined = body.data;
 		if (body.abi) {
-			const abiItem = parseAbiItem(`function ${body.abi}`);
+			const abiItem = parseAbiItem(`function ${body.abi}`) as AbiFunction;
 			calldata = encodeFunctionData({
 				abi: [abiItem],
 				functionName: abiItem.name,
@@ -271,7 +293,14 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 				nonce,
 			});
 		} catch (err) {
-			console.log(`Error submitting skip txn on nonce ${nonce}`, err);
+			console.log(
+				"Error submitting skip txn",
+				JSON.stringify({
+					wallet: walletAddress,
+					nonce,
+					error: serializeError(err),
+				}),
+			);
 			return "0x";
 		}
 	}
@@ -331,6 +360,9 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 			state.confirmedNonce = lastConfirmedOnChain;
 			await this.cleanupOldTxs(state);
 		}
+		if (state.submittedNonce < state.confirmedNonce) {
+			state.submittedNonce = state.confirmedNonce;
+		}
 
 		// Step 2: Submit new txs up to MAX_SUBMITTED in flight
 		const inFlight = state.submittedNonce - state.confirmedNonce;
@@ -358,9 +390,20 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 				await this.ctx.storage.put(`${TX_PREFIX}${nonce}`, tx);
 				state.submittedNonce = nonce;
 			} catch (err) {
-				const errMsg = err instanceof Error ? err.message : String(err);
-				console.log(`Error submitting txn on nonce ${nonce}`, err);
-
+				const error = serializeError(err);
+				const errMsg = String(error.message);
+				console.log(
+					"Error submitting txn",
+					JSON.stringify({
+						wallet: walletAddress,
+						nonce,
+						to: tx.params.to,
+						data: tx.params.data,
+						value: tx.params.value?.toString(),
+						gas: tx.params.gas?.toString(),
+						error,
+					}),
+				);
 				if (this.isRetriableError(errMsg)) {
 					// Retriable error - break and try again next alarm
 					break;

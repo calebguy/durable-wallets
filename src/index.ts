@@ -2,7 +2,12 @@ import { WalletDurableObject } from "./wallet";
 import { WalletPoolDurableObject } from "./pool";
 import type { SubmitTxRequest } from "./types";
 import { privateKeyToAccount } from "viem/accounts";
-import { type Hex, parseAbiItem, encodeFunctionData } from "viem";
+import {
+	type AbiFunction,
+	type Hex,
+	encodeFunctionData,
+	parseAbiItem,
+} from "viem";
 
 export { WalletDurableObject, WalletPoolDurableObject };
 
@@ -29,7 +34,7 @@ function validateTxRequest(body: SubmitTxRequest): string | null {
 	if (!body.to) return "Missing 'to' address";
 	if (body.abi) {
 		try {
-			const abiItem = parseAbiItem(`function ${body.abi}`);
+			const abiItem = parseAbiItem(`function ${body.abi}`) as AbiFunction;
 			encodeFunctionData({
 				abi: [abiItem],
 				functionName: abiItem.name,

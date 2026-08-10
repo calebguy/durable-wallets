@@ -2,8 +2,8 @@ import { DurableObject } from "cloudflare:workers";
 import {
 	createPublicClient,
 	http,
-	extractChain,
 	type Address,
+	type Chain,
 	type Hex,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
@@ -19,6 +19,15 @@ export interface PoolEnv {
 const BALANCE_CHECK_INTERVAL_MS = 30_000;
 const DEFAULT_MIN_BALANCE_WEI = "100000000000000"; // 0.0001 ETH
 const DISABLED_KEY = "disabledWallets";
+
+function chainFromId(rawChainId: string): Chain {
+	const chainId = Number(rawChainId);
+	const chain = Object.values(chains).find((item) => item.id === chainId);
+	if (!chain) {
+		throw new Error(`Unsupported CHAIN_ID ${rawChainId}`);
+	}
+	return chain;
+}
 
 export class WalletPoolDurableObject extends DurableObject<PoolEnv> {
 	private nextIndex = -1;
@@ -83,10 +92,7 @@ export class WalletPoolDurableObject extends DurableObject<PoolEnv> {
 		);
 
 		const client = createPublicClient({
-			chain: extractChain({
-				chains: Object.values(chains),
-				id: parseInt(this.env.CHAIN_ID),
-			}),
+			chain: chainFromId(this.env.CHAIN_ID),
 			transport: http(this.env.RPC_URL),
 		});
 
