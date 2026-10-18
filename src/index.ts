@@ -1,6 +1,6 @@
 import { WalletDurableObject } from "./wallet";
 import { WalletPoolDurableObject } from "./pool";
-import type { SubmitTxRequest } from "./types";
+import type { StoredTx, SubmitTxRequest } from "./types";
 import { privateKeyToAccount } from "viem/accounts";
 import {
 	type AbiFunction,
@@ -10,6 +10,9 @@ import {
 } from "viem";
 
 export { WalletDurableObject, WalletPoolDurableObject };
+
+const MIN_RETRY_GAS_LIMIT = 21_000n;
+const MAX_RETRY_GAS_LIMIT = 16_777_216n;
 
 let cachedAddresses: string[] | null = null;
 function getAddresses(privateKeys: string): string[] {
@@ -47,6 +50,41 @@ function validateTxRequest(body: SubmitTxRequest): string | null {
 		}
 	}
 	return null;
+}
+
+function parseRetryGasLimit(value: unknown): bigint | null {
+	if (typeof value !== "string" || !/^\d+$/.test(value)) {
+		return null;
+	}
+
+	const gasLimit = BigInt(value);
+	if (gasLimit < MIN_RETRY_GAS_LIMIT || gasLimit > MAX_RETRY_GAS_LIMIT) {
+		return null;
+	}
+	return gasLimit;
+}
+
+function serializeTransaction(transaction: StoredTx & { status: string }): Omit<
+	StoredTx,
+	"params"
+> & {
+	status: string;
+	params: {
+		to: Hex;
+		value?: string;
+		data?: Hex;
+		gas?: string;
+	};
+} {
+	const { value, gas, ...params } = transaction.params;
+	return {
+		...transaction,
+		params: {
+			...params,
+			...(value === undefined ? {} : { value: value.toString() }),
+			...(gas === undefined ? {} : { gas: gas.toString() }),
+		},
+	};
 }
 
 export default {
@@ -151,6 +189,89 @@ export default {
 				return Response.json({ wallet: address, ...status });
 			}
 
+			const retryMatch = subPath.match(/^\/tx\/(\d+)\/retry$/);
+			if (retryMatch && request.method === "POST") {
+				const nonce = parseInt(retryMatch[1], 10);
+				const body = (await request.json()) as { gasLimit?: unknown };
+				const gasLimit = parseRetryGasLimit(body.gasLimit);
+				if (gasLimit === null) {
+					return Response.json(
+						{
+							error:
+								"gasLimit must be a decimal string between 21000 and 16777216",
+						},
+						{ status: 400 },
+					);
+				}
+
+				const stub = env.WALLET.getByName(address);
+				const result = await stub.retryTransaction(nonce, gasLimit);
+				if (result.status === "not_found") {
+					return Response.json(
+						{ error: "Transaction not found" },
+						{ status: 404 },
+					);
+				}
+				if (result.status === "already_submitted") {
+					return Response.json(
+						{ error: "Transaction has already been submitted" },
+						{ status: 409 },
+					);
+				}
+				return Response.json({ wallet: address, ...result });
+			}
+
+			const cancelMatch = subPath.match(/^\/tx\/(\d+)\/cancel$/);
+			if (cancelMatch && request.method === "POST") {
+				const nonce = parseInt(cancelMatch[1], 10);
+				const body = (await request.json()) as { reason?: unknown };
+				if (
+					typeof body.reason !== "string" ||
+					body.reason.length === 0 ||
+					body.reason.length > 200
+				) {
+					return Response.json(
+						{ error: "reason must be a string between 1 and 200 characters" },
+						{ status: 400 },
+					);
+				}
+
+				const stub = env.WALLET.getByName(address);
+				const result = await stub.cancelTransaction(
+					address,
+					nonce,
+					body.reason,
+				);
+				if (result.status === "not_found") {
+					return Response.json(
+						{ error: "Transaction not found" },
+						{ status: 404 },
+					);
+				}
+				if (result.status === "already_submitted") {
+					return Response.json(
+						{ error: "Transaction has already been submitted" },
+						{ status: 409 },
+					);
+				}
+				if (result.status === "not_queue_head") {
+					return Response.json(
+						{
+							error:
+								"Only the transaction at the head of the queue can be cancelled",
+						},
+						{ status: 409 },
+					);
+				}
+				if (result.status === "submission_failed") {
+					return Response.json(
+						{ error: "Failed to submit cancellation transaction" },
+						{ status: 502 },
+					);
+				}
+				return Response.json({ wallet: address, ...result }, { status: 202 });
+			}
+
 			// GET /wallets/:address/txs - batch get transactions
 			if (subPath === "/txs" && request.method === "GET") {
 				const fromRaw = url.searchParams.get("from");
@@ -176,8 +297,8 @@ export default {
 
 				const stub = env.WALLET.getByName(address);
 				const result = await stub.getTransactions(from, to);
-				const transactions = result.transactions.map((tx) => ({
-					...tx,
+				const transactions = result.transactions.map((transaction) => ({
+					...serializeTransaction(transaction),
 					wallet: address,
 				}));
 				return Response.json({
@@ -199,7 +320,10 @@ export default {
 						{ status: 404 },
 					);
 				}
-				return Response.json({ wallet: address, ...tx });
+				return Response.json({
+					wallet: address,
+					...serializeTransaction(tx),
+				});
 			}
 		}
 

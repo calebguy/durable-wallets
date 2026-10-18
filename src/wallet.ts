@@ -1,5 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+	BaseError,
 	createWalletClient,
 	createPublicClient,
 	http,
@@ -41,24 +42,50 @@ const ADDRESS_KEY = "address";
 const DEFAULT_MAX_SUBMITTED = 3;
 const DEFAULT_POLL_INTERVAL = 2_000;
 const DEFAULT_TX_RETENTION = 50;
+const MAX_LOGGED_ERROR_LENGTH = 2_000;
+
+type RetryTransactionResult =
+	| {
+			nonce: number;
+			gasLimit: string;
+			status: "pending";
+	  }
+	| {
+			nonce: number;
+			status: "not_found" | "already_submitted";
+	  };
+
+type CancelTransactionResult =
+	| {
+			hash: Hex;
+			nonce: number;
+			status: "submitted";
+	  }
+	| {
+			nonce: number;
+			status:
+				| "not_found"
+				| "already_submitted"
+				| "not_queue_head"
+				| "submission_failed";
+	  };
+
+function getErrorMessage(error: unknown): string {
+	if (error instanceof BaseError) {
+		return [error.shortMessage, error.details].filter(Boolean).join(": ");
+	}
+	if (error instanceof Error) {
+		return error.message;
+	}
+	return String(error);
+}
 
 function serializeError(error: unknown): Record<string, unknown> {
-	if (!(error instanceof Error)) {
-		return { message: String(error) };
-	}
-
+	const message = getErrorMessage(error);
 	return {
-		name: error.name,
-		message: error.message,
-		stack: error.stack,
-		cause:
-			error.cause instanceof Error
-				? {
-						name: error.cause.name,
-						message: error.cause.message,
-						stack: error.cause.stack,
-					}
-				: error.cause,
+		name: error instanceof Error ? error.name : "Error",
+		message: message.slice(0, MAX_LOGGED_ERROR_LENGTH),
+		truncated: message.length > MAX_LOGGED_ERROR_LENGTH,
 	};
 }
 
@@ -197,6 +224,72 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 		await this.ctx.storage.deleteAlarm();
 		await this.ctx.storage.setAlarm(Date.now() + 100);
 		return { status: "ok" };
+	}
+
+	async retryTransaction(
+		nonce: number,
+		gasLimit: bigint,
+	): Promise<RetryTransactionResult> {
+		const transactionKey = `${TX_PREFIX}${nonce}`;
+		const transaction = await this.ctx.storage.get<StoredTx>(transactionKey);
+
+		if (!transaction) {
+			return { nonce, status: "not_found" };
+		}
+		if (transaction.hash) {
+			return { nonce, status: "already_submitted" };
+		}
+
+		transaction.params.gas = gasLimit;
+		delete transaction.error;
+
+		await this.ctx.storage.put(transactionKey, transaction);
+		await this.ctx.storage.setAlarm(Date.now() + 100);
+
+		return {
+			nonce,
+			gasLimit: gasLimit.toString(),
+			status: "pending",
+		};
+	}
+
+	async cancelTransaction(
+		walletAddress: string,
+		nonce: number,
+		reason: string,
+	): Promise<CancelTransactionResult> {
+		const transactionKey = `${TX_PREFIX}${nonce}`;
+		const [transaction, state] = await Promise.all([
+			this.ctx.storage.get<StoredTx>(transactionKey),
+			this.getOrInitState(walletAddress),
+		]);
+
+		if (!transaction) {
+			return { nonce, status: "not_found" };
+		}
+		if (transaction.hash) {
+			return { nonce, status: "already_submitted" };
+		}
+		if (nonce !== state.submittedNonce + 1) {
+			return { nonce, status: "not_queue_head" };
+		}
+
+		const hash = await this.skipNonce(walletAddress, nonce);
+		if (hash === "0x") {
+			return { nonce, status: "submission_failed" };
+		}
+
+		transaction.hash = hash;
+		transaction.error = `cancelled: ${reason}`;
+		state.submittedNonce = nonce;
+
+		await this.ctx.storage.put({
+			[transactionKey]: transaction,
+			[STATE_KEY]: state,
+		});
+		await this.ctx.storage.setAlarm(Date.now() + 100);
+
+		return { hash, nonce, status: "submitted" };
 	}
 
 	async getTransaction(
@@ -390,18 +483,17 @@ export class WalletDurableObject extends DurableObject<WalletEnv> {
 				await this.ctx.storage.put(`${TX_PREFIX}${nonce}`, tx);
 				state.submittedNonce = nonce;
 			} catch (err) {
-				const error = serializeError(err);
-				const errMsg = String(error.message);
+				const errMsg = getErrorMessage(err);
 				console.log(
 					"Error submitting txn",
 					JSON.stringify({
 						wallet: walletAddress,
 						nonce,
 						to: tx.params.to,
-						data: tx.params.data,
+						calldataBytes: tx.params.data ? (tx.params.data.length - 2) / 2 : 0,
 						value: tx.params.value?.toString(),
 						gas: tx.params.gas?.toString(),
-						error,
+						error: serializeError(err),
 					}),
 				);
 				if (this.isRetriableError(errMsg)) {
